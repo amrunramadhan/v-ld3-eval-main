@@ -2,7 +2,7 @@ import serial
 import struct
 import time
 
-PORT = "COM12"            # channel D COM port
+PORT = "COM6"            # channel D COM port
 CONFIG_FILE = "V-LD3 - Motion and Presence with Classifier - 3D.cfg"   # config file in the root folder
 START_BAUD = 115200       # radar's default baud rate after a reset
 
