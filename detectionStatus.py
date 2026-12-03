@@ -23,7 +23,7 @@ MAX_UNKNOWN = 1            # at most 1 empty slot allowed before a label is give
 # ---------------- Detection zone settings ----------------
 ZONE_RADIUS = 3.0          # meters: only humans closer than this to the radar count
 HOLD_S = 2.0               # seconds: keep the status on this long after the last human was seen
-VERBOSE = False            # True = also print every target on every frame
+VERBOSE = True            # True = also print every target on every frame
 
 TLV_TARGET_LIST = 308      # list of tracked targets (ID, position, velocity, ...)
 TLV_CLASSIFIER = 317       # human / non-human probabilities, 2 per target
