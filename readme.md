@@ -257,6 +257,22 @@ Config sent. The radar is now running.
 If a command is not accepted, the script stops and prints the radar's reply for
 that line. Press **RESET** on the radar board and run the script again.
 
+#### Active 20 m Human-Tracking Configuration
+
+The checked-in configuration has been extended for longer-range person tracking while
+retaining the existing chirp timing. The timing remains within the project's 12.8 ms
+FCC frame budget:
+
+| Parameter | Active value | Purpose |
+|---|---|---|
+| `chirpComnCfg` | `8 0 0 256 4 28 0` | Stable chirp configuration |
+| `chirpTimingCfg` | `6 38 0 75 59` | Stable chirp timing |
+| `rangeSelCfg` | `0.1 20.0` | Tracks targets from 0.1 m to 20 m |
+| `cfarCfg` | `2 8 4 3 0 9.5 0 0.5 0 1 1 1` | Lower 9.5 threshold improves long-range sensitivity |
+| `boundaryBox` | `-10 10 0 20 -0.5 3` | Broad tracking volume |
+| `staticBoundaryBox` | `-9 9 0.5 20 0 3` | Expanded static-target boundary |
+| `presenceBoundaryBox` | `-9 9 0.5 20 0 3` | Expanded presence-detection boundary |
+
 ### Step 3: Read the Data Stream
 
 Once the config is sent, the radar starts streaming data over the same COM
@@ -445,17 +461,17 @@ This is the final result of the project: a simple **HUMAN DETECTED** or
 **NO HUMAN** status. It uses the labels from Step 5 and adds two things:
 
 1. **A detection zone.** A target only counts if it is labelled **Human** and is
-   within **3 m** of the radar (`ZONE_RADIUS`). The distance is measured on the
-   floor plan from the radar, using the target's x and y position. The radar
-   only sees about 70° to each side (set in the config), so the zone is a
-   fan-shaped area in front of it.
+   inside the selected inner-to-outer range and angle window. The active Python
+   default is **0.0 m to 20.0 m**, with a configurable range of 0.0 m to 50.0 m.
+   The radar only sees about 70° to each side (set in the config), so the zone is
+   a fan-shaped or annular sector in front of it.
 2. **A hold time.** After the last human leaves the zone, the status stays on
    for 2 seconds (`HOLD_S`). This stops it from flickering if the radar briefly
    loses the person.
 
-The zone is set in the Python code, not in the config file, so you can change
-`ZONE_RADIUS` and `HOLD_S` at the top of `detectionStatus.py` without changing
-the radar's configuration.
+The Python zone can be adjusted interactively in `controlPanel.py` without
+changing the radar configuration. `HOLD_S` remains a separate 2-second status
+hold time.
 
 **Steps**
 
@@ -522,18 +538,28 @@ then draws the result on a control panel.
 This is the control panel while the radar is running:
 
 - **The radar view (top)** is a top-down map of the area in front of the radar.
-  The radar sits at the bottom centre, and the rings show the distance from it
-  in meters.
-- **The yellow area** is the detection zone. Only humans inside this area count
-  towards the detection result.
+  The radar sits at the bottom centre. The plot spans **50.0 m** and shows
+  concentric **5 m** rings from `0 m` to `50 m`.
+- **The yellow area** is the adjustable detection zone. It opens at
+  **0.0 m to 20.0 m** and can be extended to 50 m. Only humans inside both the
+  selected range and angle window count towards the detection result.
 - **The circles** are the targets the radar is tracking. They move on the panel
   as people or objects move in front of the radar. The legend in the top right
-  corner shows how each target has been classified.
-- **The Detection box (bottom left)** shows the final result: green when a human
-  is detected in the zone, and grey when not.
+  corner shows how each target has been classified. Tracking circles are
+  3.5–4 px so close-range targets remain crisp and separate.
+- **The Settings panel** provides dual-handle Angle (`-70°` to `+70°`) and
+  Range (`0.0 m` to `50.0 m`) controls. Slider handles use a black hover/drag
+  state, and the pill-style **Flip Left/Right** switch mirrors only radar
+  angles, target X-coordinates, the zone wedge, and the left/right Angle
+  indicator.
+- **The three status boxes** below the radar are centered from left to right:
+  **Detection:**, **Direction:**, and **Angle:**. Detection is green when a
+  human is in the active zone, Direction indicates movement direction, and Angle
+  indicates which side of the flipped/unflipped radar view is active.
 
-The other boxes underneath are part of the original panel's design and are not
-used yet.
+The panel opens maximized when supported and recalculates the Settings widget
+positions on resize. Radar, wedge, target, and slider updates use
+`draw_idle()` to keep the UI responsive without recreating patches.
 
 ---
 
@@ -543,6 +569,34 @@ used yet.
 > more panels and features to it, and you can also add other hardware, such as a
 > microcontroller or other components that act as physical outputs (for example,
 > the LED mentioned earlier).
+
+## System Architecture & Development Roadmap
+
+The current implementation runs on a PC: the V-LD3-EVAL streams UART frames,
+Python decodes the TLVs and classifier results, and the control panel presents
+the live detection state. The next phase moves the sensor decision path closer
+to the hardware and adds ESP32 connectivity.
+
+```text
+V-LD3-EVAL <-- UART --> ESP32 <-- Serial / WiFi --> PC Control Panel
+                            |
+                            +--> LED status output
+                            +--> Relay trigger
+```
+
+### ESP32 Integration Milestones
+
+| Step | Milestone | Implementation target |
+|---|---|---|
+| 1 | Hardware wiring & UART bridge | Connect the ESP32 UART lines to the V-LD3-EVAL and verify stable frame transfer. |
+| 2 | On-device TLV parsing & zone filtering | Parse target and classifier TLVs on the ESP32, then filter by the active `Range` and `Angle` limits. |
+| 3 | Physical GPIO outputs | Drive an LED for detection status and a relay for external equipment triggering. |
+| 4 | Two-way Serial and WiFi communication | Send UI `Request Payload` settings to the ESP32 and return `Raw / Respond + Data` sensor packets and status. |
+| 5 | Field testing & documentation | Test at 1 m–20 m, tune thresholds and boundaries, record final wiring, and update the project documentation. |
+
+For the ESP32 integration, the control range remains tied to the active
+0.0 m–20.0 m human-tracking configuration, while the panel retains a 50.0 m
+display scale and 5 m grid for consistent visualization and future tuning.
 
 ## References
 
