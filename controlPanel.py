@@ -1,15 +1,17 @@
 import math
 import serial
 import struct
+import sys
 import time
 from collections import deque
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import font_manager
-from matplotlib.patches import Arc, Circle, Rectangle, Wedge
+from matplotlib.patches import Arc, Circle, FancyBboxPatch, Rectangle, Wedge
+from matplotlib.widgets import RangeSlider
 
-PORT = "COM12"            # channel D COM port
+PORT = "COM6"            # channel D COM port
 CONFIG_FILE = "V-LD3 - Motion and Presence with Classifier - 3D.cfg"   # config file in the root folder
 START_BAUD = 115200       # radar's default baud rate after a reset
 
@@ -26,19 +28,20 @@ MIN_VEL = 0.3              # m/s: a known human slower than this gets no new vot
 MAX_UNKNOWN = 1            # at most 1 empty slot allowed before a label is given
 
 # ---------------- Detection zone settings ----------------
-ZONE_RADIUS = 3.0          # meters: only humans closer than this to the radar count
+ZONE_MIN_DISTANCE = 0.0    # meters: inner edge of the detection zone
+ZONE_MAX_DISTANCE = 20.0   # meters: outer edge of the detection zone
 HOLD_S = 2.0               # seconds: keep the status on this long after the last human was seen
 
 # ---------------- Control panel settings ----------------
-MAX_RANGE = 10.0           # meters: furthest range on the panel (rangeSelCfg in the config)
+MAX_RANGE = 50.0           # meters: furthest range displayed on the panel
 FOV_DEG = 70               # degrees to each side: field of view (aoaFovCfg in the config)
-RING_STEP = 2              # meters between the range rings
+RING_STEP = 5              # meters between the range rings
 FLIP_LEFT_RIGHT = False    # set to True if targets move the wrong way (left <-> right)
 TARGET_COLORS = {"Human": "#0067A5",        # blue
                  "Non-Human": "#FF8C00",    # orange
                  "Unknown": "#FF69B4"}      # pink
 TARGET_ALPHA = 0.9         # target opacity: 1 = solid, lower = more see-through
-MARKER_ALPHA = 0.5         # opacity of the range labels (2 m, 4 m ...) and their boxes
+MARKER_ALPHA = 0.5         # opacity of the range labels and their boxes
 
 TLV_TARGET_LIST = 308      # list of tracked targets (ID, position, velocity, ...)
 TLV_CLASSIFIER = 317       # human / non-human probabilities, 2 per target
@@ -91,25 +94,37 @@ def send_cfg(path):
 
 # ---------------- Step 4: parse the data ----------------
 def read_frames():
-    """Collect incoming bytes and hand out one complete frame at a time."""
-    buf = b""
+    """Poll available serial bytes and yield complete frames, or None when idle."""
+    buf = bytearray()
+    ser.timeout = 0
     while True:
-        buf += ser.read(ser.in_waiting or 1)
-        idx = buf.find(MAGIC)                      # find the start of a frame
-        if idx < 0:
-            buf = buf[-7:]                         # keep the tail in case the marker is split
-            continue
-        buf = buf[idx:]                            # throw away anything before the marker
-        if len(buf) < 16:
-            continue
-        total_len, = struct.unpack("<I", buf[12:16])   # frame size is stored in the header
-        if total_len < HEADER_LEN or total_len > MAX_FRAME:
-            buf = buf[8:]                          # bad length: skip this marker and resync
-            continue
-        if len(buf) < total_len:
-            continue                               # wait for the rest of the frame
-        frame, buf = buf[:total_len], buf[total_len:]
-        yield frame
+        available = ser.in_waiting
+        if available:
+            buf.extend(ser.read(available))
+
+        found_frame = False
+        while True:
+            idx = buf.find(MAGIC)                  # find the start of a frame
+            if idx < 0:
+                del buf[:-7]                       # keep the tail in case the marker is split
+                break
+            if idx:
+                del buf[:idx]                      # throw away anything before the marker
+            if len(buf) < 16:
+                break
+            total_len, = struct.unpack_from("<I", buf, 12)
+            if total_len < HEADER_LEN or total_len > MAX_FRAME:
+                del buf[:8]                        # bad length: skip this marker and resync
+                continue
+            if len(buf) < total_len:
+                break                              # wait for the rest of the frame
+            frame = bytes(buf[:total_len])
+            del buf[:total_len]
+            found_frame = True
+            yield frame
+
+        if not found_frame:
+            yield None
 
 
 def parse_frame(frame):
@@ -218,8 +233,16 @@ def distance(t):
     return math.hypot(t["x"], t["y"])
 
 
-def in_zone(t):
-    return distance(t) <= ZONE_RADIUS
+def azimuth_angle(t, flip_left_right=False):
+    """Floor-plan azimuth in degrees, with positive angles to the right."""
+    x = -t["x"] if flip_left_right else t["x"]
+    return math.degrees(math.atan2(x, t["y"]))
+
+
+def in_zone(t, min_dist, max_dist, min_angle, max_angle, flip_left_right=False):
+    angle = azimuth_angle(t, flip_left_right)
+    target_distance = distance(t)
+    return min_dist <= target_distance <= max_dist and min_angle <= angle <= max_angle
 
 
 
@@ -245,9 +268,11 @@ class RadarPanel:
 
     BG = "#F0F0F0"                      # window background
     LINE = "#7F7F7F"                    # thin grey borders and lines
-    W, H = 620, 480                     # panel size in pixels
+    W, H = 620, 620                     # logical canvas size; scales with the window
+    PANEL_H = 480
+    SETTINGS_H = H - PANEL_H
     CX, BASE_Y, R = 310, 132, 280       # radar position and radius of the half circle
-    BOX, PITCH = 54, 71                 # status box size and spacing
+    BOX = 54                             # status box size
 
     def __init__(self):
         plt.rcParams["toolbar"] = "None"           # no toolbar, like the original panel
@@ -255,18 +280,56 @@ class RadarPanel:
 
         self.fig = plt.figure(figsize=(self.W / 100, self.H / 100), dpi=100, facecolor=self.BG)
         self.fig.canvas.manager.set_window_title("Radar control panel")
-        self.ax = self.fig.add_axes([0, 0, 1, 1])
+        self._maximize_window()
+        self.ax = self.fig.add_axes([0, (self.H - self.PANEL_H) / self.H,
+                                     1, self.PANEL_H / self.H])
         self.ax.set_xlim(0, self.W)
-        self.ax.set_ylim(0, self.H)
+        self.ax.set_ylim(0, self.PANEL_H)
         self.ax.set_aspect("equal")
         self.ax.axis("off")
         self.scale = self.R / MAX_RANGE            # pixels per meter
+        self.min_dist = ZONE_MIN_DISTANCE
+        self.max_dist = ZONE_MAX_DISTANCE
+        self.min_angle = -FOV_DEG
+        self.max_angle = FOV_DEG
+        self.flip_left_right = FLIP_LEFT_RIGHT
         self.targets_on_panel = []                 # circles drawn for the current frame
+        self.last_targets = []
+        self.last_labels = {}
 
         self._draw_frame()
         self._draw_radar_view()
         self._draw_legend()
         self._draw_status_boxes()
+        self.settings_ax = self.fig.add_axes([0, 0, 1, self.SETTINGS_H / self.H])
+        self.settings_ax.set_xlim(0, self.W)
+        self.settings_ax.set_ylim(0, self.SETTINGS_H)
+        self.settings_ax.set_aspect("equal")
+        self.settings_ax.axis("off")
+        self._draw_settings()
+        self._slider_handles = [handle for slider in (self.angle_slider, self.range_slider)
+                                for handle in slider._handles]
+        self._dragged_slider_handle = None
+        self.fig.canvas.mpl_connect("button_press_event", self._on_button_press)
+        self.fig.canvas.mpl_connect("button_release_event", self._on_button_release)
+        self.fig.canvas.mpl_connect("motion_notify_event", self._on_slider_motion)
+        self.fig.canvas.mpl_connect("figure_leave_event", self._on_figure_leave)
+        self.fig.canvas.mpl_connect("resize_event", self._on_settings_resize)
+        self.fig.canvas.draw()
+        self._layout_settings_widgets()
+        self.fig.canvas.draw_idle()
+
+    def _maximize_window(self):
+        manager = self.fig.canvas.manager
+        window = getattr(manager, "window", None)
+        if sys.platform == "win32" and window is not None and hasattr(window, "state"):
+            window.state("zoomed")
+        elif window is not None and hasattr(window, "showMaximized"):
+            window.showMaximized()
+        else:
+            full_screen_toggle = getattr(manager, "full_screen_toggle", None)
+            if callable(full_screen_toggle):
+                full_screen_toggle()
 
     # ----- static parts (drawn once) -----
     def _draw_frame(self):
@@ -286,9 +349,14 @@ class RadarPanel:
             ax.add_patch(Wedge((cx, by), edges[i + 1] * s, 0, 180, width=RING_STEP * s,
                                fc=colour, ec="none", zorder=1))
 
-        # Detection zone: only inside the radar's field of view
-        ax.add_patch(Wedge((cx, by), ZONE_RADIUS * s, 90 - FOV_DEG, 90 + FOV_DEG,
-                           fc="#FFFF40", ec="black", lw=1, zorder=2))
+        # Detection zone: the displayed wedge mirrors floor-plan azimuth.
+        zone_min_angle = -self.max_angle if self.flip_left_right else self.min_angle
+        zone_max_angle = -self.min_angle if self.flip_left_right else self.max_angle
+        self.zone_wedge = Wedge((cx, by), self.max_dist * s,
+                                90 - zone_max_angle, 90 - zone_min_angle,
+                                width=(self.max_dist - self.min_dist) * s,
+                                fc="#FFFF40", ec="black", lw=1, zorder=2)
+        ax.add_patch(self.zone_wedge)
 
         # Range rings, angle lines and base line
         for r in edges[1:-1]:
@@ -306,17 +374,21 @@ class RadarPanel:
         ax.add_patch(Arc((cx, by), 2 * s, 2 * s, theta1=0, theta2=180, color="#FF0000", lw=2, zorder=4))
 
         # Angle labels (bold) just inside the outer ring
+        self.degree_labels = {}
         for angle in (-90, -60, -30, 0, 30, 60, 90):
             a = math.radians(angle)
             r = R - 19 if angle == 0 else R - 13 if abs(angle) == 90 else R - 12
-            ax.text(cx + r * math.sin(a), by + r * math.cos(a), f"{angle}\u00b0",
-                    ha="center", va="center", fontproperties=make_font(10, bold=True), zorder=5)
+            label = ax.text(cx + r * math.sin(a), by + r * math.cos(a),
+                            f"{-angle if self.flip_left_right else angle}\u00b0",
+                            ha="center", va="center",
+                            fontproperties=make_font(10, bold=True), zorder=5)
+            self.degree_labels[angle] = label
 
         # Range labels in boxes on the centre line
         for r in edges:
             ax.text(cx, by + r * s, f"{r:g} m", ha="center", va="center",
-                    fontproperties=make_font(9.5), alpha=MARKER_ALPHA, zorder=6,
-                    bbox=dict(boxstyle="square,pad=0.25", fc="white", ec="black", lw=0.8,
+                    fontproperties=make_font(8.5), alpha=MARKER_ALPHA, zorder=6,
+                    bbox=dict(boxstyle="square,pad=0.15", fc="white", ec="black", lw=0.8,
                               alpha=MARKER_ALPHA))
 
     def _draw_legend(self):
@@ -332,48 +404,306 @@ class RadarPanel:
             y -= gap
 
     def _draw_status_boxes(self):
-        ax, size, pitch = self.ax, self.BOX, self.PITCH
-        names = ["Detection:", "Micro det.:", "Direction:", "Angle:", "Range:", "Speed:"]
-        dividers = {"Direction:": "h", "Angle:": "v", "Range:": "h", "Speed:": "h"}
-        x0 = self.CX - (5 * pitch + size) / 2
+        ax, size = self.ax, self.BOX
+        names = ["Detection:", "Direction:", "Angle:"]
+        dividers = {"Direction:": "h", "Angle:": "v"}
+        group_x, group_width = 10, 600
+        slot_width = group_width / len(names)
         y0 = 28
         for i, name in enumerate(names):
-            x = x0 + i * pitch
+            x = group_x + (i + 0.5) * slot_width - size / 2
             ax.text(x + size / 2, y0 + size + 12, name, ha="center", va="center",
                     fontproperties=make_font(8.5))
-            box = Rectangle((x, y0), size, size, fc="white", ec=self.LINE, lw=0.8, zorder=2)
+            box = Rectangle((x, y0), size, size, fc="white", ec="none", lw=0.8, zorder=2)
             ax.add_patch(box)
             if name == "Detection:":
-                self.detection_box = box           # the only box that is live for now
+                self.detection_box = box
+            if name == "Direction:":
+                self.direction_boxes = {
+                    "positive": Rectangle((x, y0 + size / 2), size, size / 2,
+                                          fc="white", ec="none", zorder=2),
+                    "negative": Rectangle((x, y0), size, size / 2,
+                                          fc="white", ec="none", zorder=2),
+                }
+                for half in self.direction_boxes.values():
+                    ax.add_patch(half)
+            elif name == "Angle:":
+                self.angle_boxes = {
+                    "left": Rectangle((x, y0), size / 2, size,
+                                      fc="white", ec="none", zorder=2),
+                    "right": Rectangle((x + size / 2, y0), size / 2, size,
+                                       fc="white", ec="none", zorder=2),
+                }
+                for half in self.angle_boxes.values():
+                    ax.add_patch(half)
             if dividers.get(name) == "h":
                 ax.plot([x, x + size], [y0 + size / 2] * 2, color=self.LINE, lw=0.8, zorder=3)
             elif dividers.get(name) == "v":
                 ax.plot([x + size / 2] * 2, [y0, y0 + size], color=self.LINE, lw=0.8, zorder=3)
+            ax.add_patch(Rectangle((x, y0), size, size, fc="none", ec=self.LINE, lw=0.8, zorder=4))
         self.detection_box.set_facecolor("#808080")   # grey = no human detected
+
+    def _draw_settings(self):
+        ax = self.settings_ax
+        self.settings_box_bounds = (10, 8, 600, 122)
+        x0, y0, width, height = self.settings_box_bounds
+        ax.add_patch(Rectangle((x0, y0), width, height,
+                               fc="none", ec="#DCDCDC", lw=1, zorder=0))
+        ax.text(18, 130, "Settings", ha="left", va="center",
+                fontproperties=make_font(8.5),
+                bbox=dict(boxstyle="square,pad=0.15", fc=self.BG, ec="none"), zorder=1)
+
+        self.angle_label_text = ax.text(26, 70, "Angle", ha="left", va="center",
+                                        fontproperties=make_font(9))
+        self.min_angle_text = ax.text(82, 70, f"Min ({self.min_angle:+.0f}\u00b0)",
+                                      ha="left", va="center", fontproperties=make_font(9))
+        self.max_angle_text = ax.text(594, 70, f"Max ({self.max_angle:+.0f}\u00b0)",
+                                      ha="right", va="center", fontproperties=make_font(9))
+        angle_ax = self.fig.add_axes([0, 0, 0.1, 0.03], facecolor=self.BG)
+        self.angle_slider = RangeSlider(
+            angle_ax, "", -FOV_DEG, FOV_DEG, valinit=(-FOV_DEG, FOV_DEG), valstep=1,
+            track_color="#DCDCDC", facecolor="#FFFF40", edgecolor="black",
+            handle_style={"facecolor": "white", "edgecolor": "black", "size": 9})
+        self.angle_slider.valtext.set_visible(False)
+        self.angle_slider.on_changed(self._on_angle_changed)
+        angle_ax.set_visible(False)
+
+        self.range_label_text = ax.text(26, 35, "Range", ha="left", va="center",
+                                        fontproperties=make_font(9))
+        self.min_dist_text = ax.text(82, 35, f"Min ({self.min_dist:.1f} m)",
+                                     ha="left", va="center", fontproperties=make_font(9))
+        self.max_dist_text = ax.text(594, 35, f"Max ({self.max_dist:.1f} m)",
+                                     ha="right", va="center", fontproperties=make_font(9))
+        range_ax = self.fig.add_axes([0, 0, 0.1, 0.03], facecolor=self.BG)
+        self.range_slider = RangeSlider(
+            range_ax, "", 0.0, MAX_RANGE, valinit=(ZONE_MIN_DISTANCE, ZONE_MAX_DISTANCE),
+            valstep=0.5, track_color="#DCDCDC", facecolor="#FFFF40", edgecolor="black",
+            handle_style={"facecolor": "white", "edgecolor": "black", "size": 9})
+        self.range_slider.valtext.set_visible(False)
+        self.range_slider.on_changed(self._on_range_changed)
+        range_ax.set_visible(False)
+
+        flip_ax = self.fig.add_axes([0, 0, 0.1, 0.03], facecolor=self.BG)
+        flip_ax.set_xlim(0, 180)
+        flip_ax.set_ylim(0, 28)
+        flip_ax.set_axis_off()
+        self.flip_switch_ax = flip_ax
+        track_color = "#FFFF40" if self.flip_left_right else "#D9D9D9"
+        self.flip_switch_track = FancyBboxPatch(
+            (3, 4), 40, 20, boxstyle="round,pad=0,rounding_size=10",
+            fc=track_color, ec="#404040", lw=1, zorder=1)
+        flip_ax.add_patch(self.flip_switch_track)
+        self.flip_switch_knob = Circle(
+            (33 if self.flip_left_right else 13, 14), 7,
+            fc="white", ec="#404040", lw=1, zorder=2)
+        flip_ax.add_patch(self.flip_switch_knob)
+        flip_ax.text(52, 14, "Flip Left/Right", ha="left", va="center",
+                     fontproperties=make_font(9, bold=True), color="#202020")
+        flip_ax.set_visible(False)
+
+    def _layout_settings_widgets(self):
+        bounds = self.settings_box_bounds
+        # Settings is drawn on its own equal-aspect axes, so its transform gives
+        # the actual rendered border bounds after maximization or resizing.
+        corners = self.settings_ax.transData.transform(
+            [(bounds[0], bounds[1]), (bounds[0] + bounds[2], bounds[1] + bounds[3])])
+        corners_fig = self.fig.transFigure.inverted().transform(corners)
+        figure_width, figure_height = self.fig.bbox.width, self.fig.bbox.height
+        left, bottom = corners_fig[0] * (figure_width, figure_height)
+        right, top = corners_fig[1] * (figure_width, figure_height)
+        renderer = self.fig.canvas.get_renderer()
+
+        def text_width(text, widest_text):
+            current_text = text.get_text()
+            text.set_text(widest_text)
+            measured_width = text.get_window_extent(renderer).width
+            text.set_text(current_text)
+            return measured_width
+
+        label_width = max(
+            self.angle_label_text.get_window_extent(renderer).width,
+            self.range_label_text.get_window_extent(renderer).width)
+        min_width = max(
+            text_width(self.min_angle_text, f"Min ({-FOV_DEG:+.0f}\u00b0)"),
+            text_width(self.min_angle_text, f"Min ({FOV_DEG:+.0f}\u00b0)"),
+            text_width(self.min_dist_text, f"Min ({MAX_RANGE:.1f} m)"))
+        max_width = max(
+            text_width(self.max_angle_text, f"Max ({-FOV_DEG:+.0f}\u00b0)"),
+            text_width(self.max_angle_text, f"Max ({FOV_DEG:+.0f}\u00b0)"),
+            text_width(self.max_dist_text, f"Max ({MAX_RANGE:.1f} m)"))
+
+        padding = 16
+        label_min_gap = 8
+        readout_slider_gap = 16
+        content_left = left + padding
+        content_right = right - padding
+        min_x = content_left + label_width + label_min_gap
+        slider_left = min_x + min_width + readout_slider_gap
+        slider_right = content_right - max_width - readout_slider_gap
+        slider_width = slider_right - slider_left
+
+        def set_text_position(text, x, y, horizontal_alignment):
+            text.set_ha(horizontal_alignment)
+            text.set_position(self.settings_ax.transData.inverted().transform((x, y)))
+
+        def set_axes_position(axes, x, y, width, height):
+            figure_corners = self.fig.transFigure.inverted().transform(
+                [(x, y), (x + width, y + height)])
+            axes.set_position([figure_corners[0, 0], figure_corners[0, 1],
+                               figure_corners[1, 0] - figure_corners[0, 0],
+                               figure_corners[1, 1] - figure_corners[0, 1]])
+            axes.set_visible(True)
+
+        angle_y = bottom + (top - bottom) * 0.50
+        range_y = bottom + (top - bottom) * 0.22
+        slider_height = min(22, (top - bottom) * 0.18)
+        set_text_position(self.angle_label_text, content_left, angle_y, "left")
+        set_text_position(self.min_angle_text, min_x, angle_y, "left")
+        set_text_position(self.max_angle_text, content_right, angle_y, "right")
+        set_text_position(self.range_label_text, content_left, range_y, "left")
+        set_text_position(self.min_dist_text, min_x, range_y, "left")
+        set_text_position(self.max_dist_text, content_right, range_y, "right")
+        set_axes_position(self.angle_slider.ax, slider_left, angle_y - slider_height / 2,
+                          slider_width, slider_height)
+        set_axes_position(self.range_slider.ax, slider_left, range_y - slider_height / 2,
+                          slider_width, slider_height)
+
+        switch_width = min(180, content_right - content_left)
+        switch_height = min(28, (top - bottom) * 0.22)
+        set_axes_position(self.flip_switch_ax, content_left, top - padding - switch_height,
+                          switch_width, switch_height)
+
+    def _on_settings_resize(self, event):
+        self.ax.apply_aspect()
+        self.settings_ax.apply_aspect()
+        self._layout_settings_widgets()
+        self.fig.canvas.draw_idle()
+
+    def _on_range_changed(self, val):
+        self.min_dist, self.max_dist = val
+        self.min_dist_text.set_text(f"Min ({self.min_dist:.1f} m)")
+        self.max_dist_text.set_text(f"Max ({self.max_dist:.1f} m)")
+        self.zone_wedge.set_radius(self.max_dist * self.scale)
+        self.zone_wedge.set_width((self.max_dist - self.min_dist) * self.scale)
+        self.fig.canvas.draw_idle()
+
+    def _on_angle_changed(self, val):
+        self.min_angle, self.max_angle = val
+        self.min_angle_text.set_text(f"Min ({self.min_angle:+.0f}\u00b0)")
+        self.max_angle_text.set_text(f"Max ({self.max_angle:+.0f}\u00b0)")
+        self._update_zone_wedge_angles()
+        self.fig.canvas.draw_idle()
+
+    def _update_zone_wedge_angles(self):
+        zone_min_angle = -self.max_angle if self.flip_left_right else self.min_angle
+        zone_max_angle = -self.min_angle if self.flip_left_right else self.max_angle
+        self.zone_wedge.set_theta1(90 - zone_max_angle)
+        self.zone_wedge.set_theta2(90 - zone_min_angle)
+
+    def _on_button_press(self, event):
+        if event.button != 1:
+            return
+        if event.inaxes is self.flip_switch_ax:
+            self.flip_left_right = not self.flip_left_right
+            self._set_flip_switch_state()
+            return
+        handle = self._slider_handle_at(event)
+        if handle is not None:
+            self._dragged_slider_handle = handle
+            self._set_slider_handle_state(handle)
+
+    def _on_button_release(self, event):
+        self._dragged_slider_handle = None
+        self._set_slider_handle_state(self._slider_handle_at(event))
+
+    def _on_slider_motion(self, event):
+        handle = self._dragged_slider_handle or self._slider_handle_at(event)
+        self._set_slider_handle_state(handle)
+
+    def _on_figure_leave(self, event):
+        if self._dragged_slider_handle is None:
+            self._set_slider_handle_state(None)
+
+    def _slider_handle_at(self, event):
+        for slider in (self.angle_slider, self.range_slider):
+            if event.inaxes is not slider.ax:
+                continue
+            for handle in slider._handles:
+                contains, _ = handle.contains(event)
+                if contains:
+                    return handle
+        return None
+
+    def _set_slider_handle_state(self, active_handle):
+        changed = False
+        for handle in self._slider_handles:
+            facecolor = "black" if handle is active_handle else "white"
+            markersize = 11 if handle is active_handle else 9
+            if (handle.get_markerfacecolor() != facecolor
+                    or handle.get_markeredgecolor() != "black"
+                    or handle.get_markersize() != markersize):
+                handle.set_markerfacecolor(facecolor)
+                handle.set_markeredgecolor("black")
+                handle.set_markersize(markersize)
+                changed = True
+        if changed:
+            self.fig.canvas.draw_idle()
+
+    def _set_flip_switch_state(self):
+        global FLIP_LEFT_RIGHT
+        FLIP_LEFT_RIGHT = self.flip_left_right
+        self.flip_switch_track.set_facecolor(
+            "#FFFF40" if self.flip_left_right else "#D9D9D9")
+        self.flip_switch_knob.center = (33 if self.flip_left_right else 13, 14)
+        for angle, label in self.degree_labels.items():
+            label.set_text(f"{-angle if self.flip_left_right else angle}\u00b0")
+        self._update_zone_wedge_angles()
+        self._draw_targets()
+        self.fig.canvas.draw_idle()
 
     # ----- live parts (redrawn every frame) -----
     def is_open(self):
         return plt.fignum_exists(self.fig.number)
 
-    def update(self, targets, labels, detected):
+    def _draw_targets(self):
         # Remove last frame's circles, then draw the current ones
         for circle in self.targets_on_panel:
             circle.remove()
         self.targets_on_panel.clear()
 
-        for t in targets:
-            x = -t["x"] if FLIP_LEFT_RIGHT else t["x"]
-            if t["y"] < 0 or math.hypot(x, t["y"]) > MAX_RANGE:
+        for t in self.last_targets:
+            x_plot = -t["x"] if self.flip_left_right else t["x"]
+            if t["y"] < 0 or math.hypot(x_plot, t["y"]) > MAX_RANGE:
                 continue                           # outside the panel
-            circle = Circle((self.CX + x * self.scale, self.BASE_Y + t["y"] * self.scale),
-                            radius=7, fc=TARGET_COLORS[labels[t["tid"]]], ec="none", alpha=TARGET_ALPHA, zorder=7)
+            circle = Circle((self.CX + x_plot * self.scale,
+                             self.BASE_Y + t["y"] * self.scale),
+                            radius=3.5, fc=TARGET_COLORS[self.last_labels[t["tid"]]],
+                            ec="none", alpha=TARGET_ALPHA, zorder=7)
             self.ax.add_patch(circle)
             self.targets_on_panel.append(circle)
 
+    def update(self, targets, labels, detected, humans_in_zone):
+        self.last_targets = targets
+        self.last_labels = labels
+        self._draw_targets()
+
         # Detection box: green when a human is detected, grey otherwise
         self.detection_box.set_facecolor("#008000" if detected else "#808080")
+        directions = {key: False for key in self.direction_boxes}
+        sides = {key: False for key in self.angle_boxes}
+        for target in humans_in_zone:
+            if target["vy"] > 0.1:
+                directions["positive"] = True
+            elif target["vy"] < -0.1:
+                directions["negative"] = True
+            side = "left" if azimuth_angle(target, self.flip_left_right) < 0 else "right"
+            sides[side] = True
+        for key, box in self.direction_boxes.items():
+            box.set_facecolor("#008000" if directions[key] else "white")
+        for key, box in self.angle_boxes.items():
+            box.set_facecolor("#008000" if sides[key] else "white")
         self.fig.canvas.draw_idle()
-        plt.pause(0.001)                            # lets the window redraw
+        self.fig.canvas.flush_events()
 
 
 def main():
@@ -391,13 +721,22 @@ def main():
 
     try:
         for frame in read_frames():
+            if frame is None:
+                panel.fig.canvas.flush_events()
+                if not panel.is_open():
+                    break
+                time.sleep(0.001)
+                continue
             frame_num, num_pts, tlvs = parse_frame(frame)
             targets = parse_targets(tlvs)
             labels = classifier.update(targets)
 
             # A target counts only if it is labelled Human AND is inside the zone
             humans_in_zone = [t for t in targets
-                              if labels[t["tid"]] == "Human" and in_zone(t)]
+                              if labels[t["tid"]] == "Human"
+                              and in_zone(t, panel.min_dist, panel.max_dist,
+                                          panel.min_angle, panel.max_angle,
+                                          panel.flip_left_right)]
             now = time.monotonic()
             if humans_in_zone:
                 last_seen = now
@@ -407,7 +746,7 @@ def main():
                 print(f"frame {frame_num:5d} | {'HUMAN DETECTED' if detected else 'NO HUMAN'}")
                 was_detected = detected
 
-            panel.update(targets, labels, detected)
+            panel.update(targets, labels, detected, humans_in_zone)
             if not panel.is_open():        # the window was closed
                 break
     except KeyboardInterrupt:
